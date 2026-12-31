@@ -234,8 +234,8 @@ Manifest: `k8s/ingress.yaml` (`ingressClassName: nginx`, TLS secret `wisecow-tls
 
 - **Status Distinction:**
   - ✅ **Static YAML validated** via `pytest` (`test_ingress_tls_manifest`).
-  - ⚙️ **Automated in GitHub Actions** (`integration-test` job using `kind`, `ingress-nginx` `controller-v1.15.1`, and `openssl` self-signed cert).
-  - ⏸ **Live HTTPS/TLS NOT yet verified** (awaiting first GitHub push; unavailable on local Windows workstation).
+  - ✅ **Self-signed TLS verified on ephemeral `kind` cluster** in GitHub Actions Run [`52912568705`](https://github.com/mdsaidanima/AccuKnox-QA-Assessment/actions/runs/52912568705) (`ingress-nginx` `controller-v1.15.1`, `wisecow-tls` secret, HTTP → HTTPS redirect, HTTPS `--cacert` `<pre>` check, and untrusted cert rejection without `--cacert`).
+  - ⏸ **Production TLS (`cert-manager` / public CA) not deployed** (requires a public domain and persistent cluster).
 
 Full local self-signed certificate steps and production `cert-manager` overview are documented in [documentation/setup_guide.md](documentation/setup_guide.md#7-https--tls-setup--challenge-goal). Never commit `*.key` or `*.crt` files (excluded by `.gitignore`).
 
@@ -296,8 +296,7 @@ For manual and automated QA traceability, import [documentation/test_cases.csv](
 
 ## 14. Actual Verification Results
 
-Executed on **2026-12-31** (Windows, Python `3.14.4`, `.venv`):
-
+### Local Verification (Windows, Python `3.14.4`, `.venv`)
 - **`pytest -v`:** **81 passed, 0 failed, 0 skipped in 4.85s**
   - `66` mocked unit tests (PASS)
   - `9` static config validation tests for Wisecow/Docker/K8s/Ingress/kind/CI-CD (PASS)
@@ -306,10 +305,17 @@ Executed on **2026-12-31** (Windows, Python `3.14.4`, `.venv`):
   - `system_health_monitor.py`: Detected real host memory at `81.40%` (> `80.00%`), logged warning alert, exited with code `1`.
   - `system_health_monitor.py --json`: Verified pure valid JSON on `stdout`, logs cleanly on `stderr`.
   - `application_health_checker.py "not-a-url"`: Rejected cleanly with exit code `2`.
-- **Blocked / Not Run (no fabricated results):**
-  - `docker build` / container run / live Wisecow HTTP checks — **Blocked** (Docker & WSL2 not installed).
-  - `kubectl apply` / pod readiness / Service / live TLS Ingress — **Blocked** (Kubernetes cluster not installed).
-  - Live GitHub Actions push & GHCR image push — **Not Run** (repo not pushed to GitHub yet).
+
+### GitHub Actions CI Verification (`ubuntu-latest`, Run [`52912568705`](https://github.com/mdsaidanima/AccuKnox-QA-Assessment/actions/runs/52912568705))
+- **Overall Result:** **`success`** (`commit 188dbbe`, `2026-12-31T06:00:44Z → 06:04:07Z`)
+  - **`test` (`Python Tests & Static Validation (Linux)`):** `success` (14s) — artifact `python-linux-test-logs`
+  - **`integration-test` (`Docker, Kind K8s & TLS Integration Tests`):** `success` (2m 09s) — Docker build, non-root `uid=10001`, 3 sequential `<pre>` checks, ephemeral `kind` cluster (`2` ready replicas), Service `port-forward`, pod self-healing, `ingress-nginx` (`controller-v1.15.1`), self-signed TLS HTTPS verification, artifact `integration-test-logs`
+  - **`build-and-push` (`Build & Push Image to GHCR`):** `success` (40s) — published public image **`ghcr.io/mdsaidanima/accuknox-qa-assessment`** (`latest` and `sha-188dbbe1afb52cc498dfd4a0fb7226cf814d60ea`, both verified `HTTP 200`, digest `sha256:a461f0e51e73c57b10a4811fb9d15099f7cc70fcb5a7d3da3b981179ade1ff84`)
+  - **`deploy` (`Deploy to Persistent Kubernetes (Optional)`):** `skipped` (expected — no persistent external cluster configured)
+
+### Remaining Not Run Items
+- **`TC-CI-03`:** Pull Request build-without-push run (no PR opened yet).
+- **`TC-AHC-11`:** Exact `application_health_checker.py` exit code/JSON against live `wisecow.sh` (step ran with `set +e`; download `integration-test-logs` artifact from GitHub Actions UI to verify before marking Pass).
 
 Full report: [documentation/test_report.md](documentation/test_report.md).
 
@@ -317,10 +323,10 @@ Full report: [documentation/test_report.md](documentation/test_report.md).
 
 ## 15. Known Limitations
 
-1. **Docker & Kubernetes runtime tests are blocked** until WSL2, Docker Desktop, `kubectl`, and `minikube`/`kind` are installed on the local machine.
-2. **Original `wisecow.sh` HTTP compliance:** Sends `HTTP/1.1 200\n\n\n<pre>...</pre>` without a reason phrase or `Content-Type` header and is single-threaded with a named pipe (`response`). Preserved intentionally to respect the original source requirement; verify `curl` / `application_health_checker.py` compatibility once containerized.
-3. **`system_health_monitor.py` tested on Windows:** Works cross-platform via `psutil`, with Linux as the primary target (`/` disk path by default on Linux, `C:\` on Windows). Native Linux verification is still pending.
-4. **GHCR image path in `k8s/deployment.yaml`:** Configured as `ghcr.io/mdsaidanima/accuknox-qa-assessment:latest` (lowercase). Note that the GHCR package only exists after the first successful push to `main` on GitHub.
+1. **Local workstation lacks Docker/WSL2/Kubernetes:** Runtime Docker, `kind` Kubernetes, and self-signed TLS checks are verified on GitHub-hosted Ubuntu runners rather than locally.
+2. **Original `wisecow.sh` HTTP compliance:** Sends `HTTP/1.1 200\n\n\n<pre>...</pre>` without a reason phrase or `Content-Type` header and is single-threaded with a named pipe (`response`). Preserved intentionally to respect the original source requirement.
+3. **Ephemeral vs. Persistent Kubernetes:** CI verifies Kubernetes deployment on a temporary `kind` cluster; persistent continuous deployment (`deploy` job) is intentionally `skipped` until an external cluster and `KUBECONFIG_BASE64` secret are configured.
+4. **Production TLS & `ingress-nginx`:** CI verifies self-signed TLS with `ingress-nginx` `controller-v1.15.1` (retired upstream March 2026). Production deployments should use a public CA (`cert-manager`/Let's Encrypt) and consider the Kubernetes Gateway API.
 
 ---
 

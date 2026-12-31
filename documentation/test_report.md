@@ -2,9 +2,9 @@
 
 **Date:** 2026-12-31  
 **Environment:** Windows (PowerShell 5.1), Python 3.14.4, `.venv` (`pytest 9.2.0`, `psutil 7.2.2`, `requests 2.34.2`, `PyYAML 6.0.5`)  
-**Tooling Limitations:** WSL2, Docker Desktop, `kubectl`, and local Kubernetes (`minikube`/`kind`) are **not installed** on this workstation. No remote GitHub repository has been published yet.
+**Tooling Limitations:** WSL2, Docker Desktop, `kubectl`, and local Kubernetes (`minikube`/`kind`) are **not installed** on the local Windows workstation; Docker, ephemeral `kind` Kubernetes, `ingress-nginx`, self-signed TLS, and Linux `pytest` execution were instead verified on GitHub-hosted `ubuntu-latest` runners.
 
-> **Integrity Notice:** Every result below reflects an actual command run in this workspace. No runtime Docker, Kubernetes, TLS, or GitHub Actions results have been fabricated.
+> **Integrity Notice:** Every result below reflects an actual command or GitHub Actions job verified in this session. Raw artifact files require GitHub authentication to download via API, so sub-details captured with `set +e` are explicitly noted for artifact review rather than guessed.
 
 ---
 
@@ -49,14 +49,32 @@ Result: **81 passed, 0 failed, 0 skipped in 4.85s** (exit code `0`)
 
 ---
 
-## 4. Test Cases Breakdown (`documentation/test_cases.csv`)
+## 4. GitHub Actions Live CI Verification (Run `52912568705`)
+
+- **Repository:** https://github.com/mdsaidanima/AccuKnox-QA-Assessment
+- **Workflow Run:** https://github.com/mdsaidanima/AccuKnox-QA-Assessment/actions/runs/52912568705
+- **Commit:** `188dbbe1afb52cc498dfd4a0fb7226cf814d60ea`
+- **Overall Conclusion:** **`success`** (`06:00:44Z` → `06:04:07Z`)
+
+| Job | Status | Conclusion | Duration | Key Verified Checks |
+|---|---|---|---|---|
+| `Python Tests & Static Validation (Linux)` | completed | **success** | 14s | Linux `pytest -v`, real Linux `system_health_monitor.py`, artifact `python-linux-test-logs` (`id=18308053883`, 4,445 bytes) |
+| `Docker, Kind K8s & TLS Integration Tests` | completed | **success** | 2m 09s | `docker build`, non-root `uid=10001`, 3 sequential `<pre>` HTTP checks, ephemeral `kind` cluster, `2` ready replicas, Service `port-forward`, pod self-healing, `ingress-nginx` (`controller-v1.15.1`), self-signed TLS cert (`wisecow-tls`), HTTP→HTTPS redirect, HTTPS `--cacert`, untrusted TLS rejection, cluster cleanup, artifact `integration-test-logs` (`id=18308054342`, 15,566 bytes) |
+| `Build & Push Image to GHCR` | completed | **success** | 40s | Built & pushed `ghcr.io/mdsaidanima/accuknox-qa-assessment` (`latest` and `sha-188dbbe1afb52cc498dfd4a0fb7226cf814d60ea`), both verified publicly pullable (`HTTP 200`, digest `sha256:a461f0e51e73c57b10a4811fb9d15099f7cc70fcb5a7d3da3b981179ade1ff84`) |
+| `Deploy to Persistent Kubernetes (Optional)` | completed | **skipped** | — | Expected: no persistent external cluster / `ENABLE_K8S_DEPLOY` configured |
+
+> **Important Distinction:** Job 2 runs against a **temporary ephemeral `kind` cluster** created and destroyed within the runner. Job 4 (persistent external CD) remains optional and `skipped`.
+
+---
+
+## 5. Test Cases Breakdown (`documentation/test_cases.csv`)
 
 Total documented test cases: **41**
 
 | Status | Count | Test Areas |
 |---|---:|---|
-| **Pass** | 29 | Static config checks (Docker, K8s, Ingress, CI/CD, LF/License), mocked unit tests, real OS/HTTP integration tests, CLI smoke checks |
-| **Blocked** | 9 | `TC-DOC-03`, `TC-DOC-04`, `TC-APP-02`, `TC-APP-03`, `TC-K8S-03`, `TC-K8S-04`, `TC-K8S-05`, `TC-TLS-02`, `TC-AHC-11` (unavailable locally; automated in GitHub Actions `integration-test` job using Docker, ephemeral `kind`, `ingress-nginx`, and `openssl` — awaiting first GitHub push) |
-| **Not Run** | 3 | `TC-CI-02`, `TC-CI-03`, `TC-SHM-11` (automated in GitHub Actions `test`/`build-and-push` jobs on `ubuntu-latest` — awaiting first GitHub push) |
+| **Pass** | 39 | Local Windows `pytest` (81 tests) & CLI smoke checks + verified GitHub Actions Run `52912568705` (Linux monitor, Docker build/non-root/HTTP/sequential, `kind` K8s deploy/Service/self-healing, self-signed TLS Ingress, GHCR push) |
+| **Blocked** | 0 | All previously blocked Docker/K8s/TLS checks executed and passed on GitHub-hosted Ubuntu runners |
+| **Not Run** | 2 | `TC-CI-03` (no Pull Request opened yet), `TC-AHC-11` (informational `set +e` capture ran in CI; download artifact `integration-test-logs` to confirm exact exit code/JSON before marking Pass) |
 
 See [test_cases.csv](file:///c:/Users/mdsai/AccuKnox-QA-Assessment/documentation/test_cases.csv) for full details per case.
