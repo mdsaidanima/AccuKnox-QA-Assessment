@@ -1,0 +1,35 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Runtime logs and temporary files
+logs/
+ci-logs/
+*.log
+response
+
+# TLS keys and local certificates (NEVER commit private keys!)
+certs/
+*.key
+*.crt
+*.pem
+tls.yaml
+kubeconfig*
+
+# OS / Editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+.env
+.env.*

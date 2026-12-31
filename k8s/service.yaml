@@ -1,0 +1,19 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: wisecow-service
+  labels:
+    app: wisecow
+    app.kubernetes.io/name: wisecow
+    app.kubernetes.io/component: web
+spec:
+  # ClusterIP works cleanly with Ingress and `kubectl port-forward`.
+  # Change to `NodePort` only if exposing directly without an Ingress controller.
+  type: ClusterIP
+  selector:
+    app: wisecow
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
+      protocol: TCP

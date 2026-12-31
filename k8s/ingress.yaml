@@ -1,0 +1,44 @@
+# Challenge Goal: HTTPS / TLS Ingress Configuration for Wisecow
+# Status: Configuration provided; requires an Ingress Controller (e.g. ingress-nginx)
+# and a TLS Secret (`wisecow-tls`) to be verified in a live Kubernetes cluster.
+#
+# Local self-signed certificate example (run locally, do NOT commit private keys):
+#   openssl req -x509 -nodes -days 365 -newkey rsa:2048 \
+#     -keyout certs/wisecow.key -out certs/wisecow.crt \
+#     -subj "/CN=wisecow.local/O=AccuKnox-QA-Assessment" \
+#     -addext "subjectAltName=DNS:wisecow.local"
+#
+#   kubectl create secret tls wisecow-tls \
+#     --cert=certs/wisecow.crt \
+#     --key=certs/wisecow.key
+#
+# For production clusters with cert-manager, uncomment the cert-manager annotation
+# below and configure a matching ClusterIssuer (e.g. Let's Encrypt).
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: wisecow-ingress
+  labels:
+    app: wisecow
+    app.kubernetes.io/name: wisecow
+  annotations:
+    nginx.ingress.kubernetes.io/ssl-redirect: "true"
+    nginx.ingress.kubernetes.io/backend-protocol: "HTTP"
+    # cert-manager.io/cluster-issuer: "letsencrypt-prod"
+spec:
+  ingressClassName: nginx
+  tls:
+    - hosts:
+        - wisecow.local
+      secretName: wisecow-tls
+  rules:
+    - host: wisecow.local
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: wisecow-service
+                port:
+                  number: 80

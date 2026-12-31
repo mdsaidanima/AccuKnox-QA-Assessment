@@ -1,0 +1,41 @@
+# Version control & CI/CD
+.git
+.github
+.gitignore
+.gitattributes
+
+# Python tooling, scripts, and tests (not needed in the Wisecow runtime image)
+.venv
+venv
+env
+__pycache__
+*.pyc
+*.pyo
+.pytest_cache
+scripts
+tests
+requirements.txt
+pytest.ini
+
+# Kubernetes manifests & documentation
+k8s
+documentation
+README.md
+*.md
+*.csv
+
+# Logs, local secrets, and temporary files
+logs
+ci-logs
+*.log
+certs
+*.key
+*.crt
+*.pem
+.env
+.env.*
+response
+.DS_Store
+Thumbs.db
+.vscode
+.idea

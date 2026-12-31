@@ -1,0 +1,441 @@
+name: Wisecow CI/CD
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+# Minimal default permissions (principle of least privilege)
+permissions:
+  contents: read
+
+env:
+  REGISTRY: ghcr.io
+  KIND_CLUSTER_NAME: wisecow-ci
+  INGRESS_NGINX_VERSION: controller-v1.15.1
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # Job 1: Execute Python unit, integration, and static config tests on Linux
+  # ---------------------------------------------------------------------------
+  test:
+    name: Python Tests & Static Validation (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Prepare CI log directory
+        run: mkdir -p ci-logs
+
+      - name: Run pytest suite on Linux
+        shell: bash
+        run: |
+          set -o pipefail
+          pytest -v --junitxml=ci-logs/pytest-results.xml 2>&1 | tee ci-logs/pytest-linux.log
+
+      - name: Run real Linux system health monitor check
+        shell: bash
+        run: |
+          set +e
+          python scripts/system_health_monitor.py \
+            --disk-path / \
+            --cpu-interval 0.5 \
+            --top-processes 5 \
+            --log-file ci-logs/linux-system-health.log \
+            --json > ci-logs/linux-system-health.json 2>> ci-logs/linux-system-health-stderr.log
+          EXIT_CODE=$?
+          echo "system_health_monitor.py exit code: ${EXIT_CODE}" | tee -a ci-logs/linux-system-health-stderr.log
+          # Exit 0 = healthy, Exit 1 = threshold alert (possible on shared runners); Exit 2 = real error
+          if [ "${EXIT_CODE}" -eq 2 ]; then
+            exit 2
+          fi
+          exit 0
+
+      - name: Upload Linux Python test artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: python-linux-test-logs
+          path: ci-logs/
+          retention-days: 14
+
+  # ---------------------------------------------------------------------------
+  # Job 2: Ephemeral Docker + Kind Kubernetes + Ingress/TLS Integration Tests
+  # Runs on a free GitHub-hosted Ubuntu runner; cluster is deleted afterwards.
+  # This is NOT persistent production CD (see Job 4 for optional external CD).
+  # ---------------------------------------------------------------------------
+  integration-test:
+    name: Docker, Kind K8s & TLS Integration Tests
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python for health checker tests
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Prepare CI log directory
+        run: mkdir -p ci-logs
+
+      # --- Step A: Build & verify Docker container ---
+      - name: Build Wisecow Docker image
+        shell: bash
+        run: |
+          set -o pipefail
+          docker build -t wisecow:ci . 2>&1 | tee ci-logs/docker-build.log
+          docker images wisecow:ci | tee -a ci-logs/docker-build.log
+
+      - name: Run Wisecow container and verify HTTP response
+        shell: bash
+        run: |
+          set -euo pipefail
+          LOG="ci-logs/docker-container-test.log"
+
+          docker run -d --name wisecow-ci -p 4499:4499 wisecow:ci | tee -a "$LOG"
+          sleep 3
+
+          echo "=== docker ps ===" | tee -a "$LOG"
+          docker ps -a --filter name=wisecow-ci | tee -a "$LOG"
+
+          echo "=== non-root user check ===" | tee -a "$LOG"
+          USER_ID="$(docker exec wisecow-ci id)"
+          echo "$USER_ID" | tee -a "$LOG"
+          echo "$USER_ID" | grep -q "uid=10001"
+
+          echo "=== sequential HTTP checks ===" | tee -a "$LOG"
+          for i in 1 2 3; do
+            echo "--- request $i ---" | tee -a "$LOG"
+            RESP="$(curl -i -sS --max-time 10 http://127.0.0.1:4499 || curl -i -sS --http0.9 --max-time 10 http://127.0.0.1:4499)"
+            echo "$RESP" | tee -a "$LOG"
+            echo "$RESP" | grep -q "<pre>"
+            sleep 0.5
+          done
+
+          echo "=== application_health_checker.py vs container ===" | tee -a "$LOG"
+          set +e
+          python scripts/application_health_checker.py http://127.0.0.1:4499 \
+            --timeout 5 --retries 2 --retry-delay 1 \
+            --log-file ci-logs/health-checker-docker.log \
+            --json > ci-logs/health-checker-docker.json 2> ci-logs/health-checker-docker-stderr.log
+          AHC_EXIT=$?
+          echo "health checker exit code: ${AHC_EXIT}" | tee -a "$LOG"
+          set -e
+
+          echo "=== docker logs ===" | tee -a "$LOG"
+          docker logs wisecow-ci 2>&1 | tee -a "$LOG"
+
+      - name: Clean up Docker test container
+        if: always()
+        run: |
+          docker logs wisecow-ci > ci-logs/docker-logs-final.log 2>&1 || true
+          docker rm -f wisecow-ci || true
+
+      # --- Step B: Ephemeral Kubernetes cluster via kind ---
+      - name: Create temporary kind Kubernetes cluster
+        uses: helm/kind-action@v1
+        with:
+          cluster_name: ${{ env.KIND_CLUSTER_NAME }}
+          config: .github/kind-config.yaml
+          wait: 120s
+
+      - name: Load Wisecow Docker image into kind
+        run: kind load docker-image wisecow:ci --name "${KIND_CLUSTER_NAME}"
+
+      - name: Deploy Wisecow manifests and verify pod readiness
+        shell: bash
+        run: |
+          set -euo pipefail
+          LOG="ci-logs/k8s-deployment.log"
+
+          kubectl set image --local -f k8s/deployment.yaml wisecow=wisecow:ci -o yaml | kubectl apply -f - | tee -a "$LOG"
+          kubectl apply -f k8s/service.yaml | tee -a "$LOG"
+
+          echo "=== Waiting for rollout ===" | tee -a "$LOG"
+          kubectl rollout status deployment/wisecow-deployment --timeout=180s | tee -a "$LOG"
+
+          echo "=== Deployments, Pods, Services, Endpoints ===" | tee -a "$LOG"
+          kubectl get deployments,pods,svc,endpoints -l app=wisecow -o wide | tee -a "$LOG"
+
+          echo "=== Verify 2 ready replicas ===" | tee -a "$LOG"
+          READY="$(kubectl get deployment wisecow-deployment -o jsonpath='{.status.readyReplicas}')"
+          echo "readyReplicas=${READY}" | tee -a "$LOG"
+          test "${READY}" -eq 2
+
+      - name: Verify Kubernetes Service accessibility and app health
+        shell: bash
+        run: |
+          set -euo pipefail
+          LOG="ci-logs/k8s-service-test.log"
+
+          kubectl port-forward svc/wisecow-service 8080:80 > ci-logs/port-forward.log 2>&1 &
+          PF_PID=$!
+          trap 'kill "${PF_PID}" 2>/dev/null || true' EXIT
+
+          sleep 3
+          echo "=== Service HTTP check via port-forward ===" | tee -a "$LOG"
+          RESP="$(curl -i -sS --max-time 10 http://127.0.0.1:8080 || curl -i -sS --http0.9 --max-time 10 http://127.0.0.1:8080)"
+          echo "$RESP" | tee -a "$LOG"
+          echo "$RESP" | grep -q "<pre>"
+
+          echo "=== application_health_checker.py vs K8s Service ===" | tee -a "$LOG"
+          set +e
+          python scripts/application_health_checker.py http://127.0.0.1:8080 \
+            --timeout 5 --retries 3 --retry-delay 1 \
+            --log-file ci-logs/health-checker-k8s.log \
+            --json > ci-logs/health-checker-k8s.json 2> ci-logs/health-checker-k8s-stderr.log
+          echo "health checker exit code: $?" | tee -a "$LOG"
+          set -e
+
+      - name: Verify pod self-healing after deleting one replica
+        shell: bash
+        run: |
+          set -euo pipefail
+          LOG="ci-logs/k8s-self-healing.log"
+          POD_TO_DELETE="$(kubectl get pods -l app=wisecow -o jsonpath='{.items[0].metadata.name}')"
+          echo "Deleting pod: ${POD_TO_DELETE}" | tee -a "$LOG"
+          kubectl delete pod "${POD_TO_DELETE}" --wait=false | tee -a "$LOG"
+          sleep 2
+          kubectl rollout status deployment/wisecow-deployment --timeout=180s | tee -a "$LOG"
+          kubectl get pods -l app=wisecow -o wide | tee -a "$LOG"
+
+      # --- Step C: Ingress Controller & Self-Signed TLS Verification ---
+      - name: Install ingress-nginx controller and verify HTTPS TLS
+        shell: bash
+        run: |
+          set -euo pipefail
+          LOG="ci-logs/k8s-ingress-tls.log"
+
+          echo "=== Installing ingress-nginx (${INGRESS_NGINX_VERSION}) ===" | tee -a "$LOG"
+          kubectl apply -f "https://raw.githubusercontent.com/kubernetes/ingress-nginx/${INGRESS_NGINX_VERSION}/deploy/static/provider/kind/deploy.yaml" | tee -a "$LOG"
+
+          echo "=== Waiting for ingress-nginx controller pod ===" | tee -a "$LOG"
+          kubectl wait --namespace ingress-nginx \
+            --for=condition=ready pod \
+            --selector=app.kubernetes.io/component=controller \
+            --timeout=180s | tee -a "$LOG"
+
+          echo "=== Generating local self-signed TLS certificate ===" | tee -a "$LOG"
+          mkdir -p /tmp/wisecow-certs
+          openssl req -x509 -nodes -days 1 -newkey rsa:2048 \
+            -keyout /tmp/wisecow-certs/wisecow.key \
+            -out /tmp/wisecow-certs/wisecow.crt \
+            -subj "/CN=wisecow.local/O=AccuKnox-QA-Assessment-CI" \
+            -addext "subjectAltName=DNS:wisecow.local" 2>&1 | tee -a "$LOG"
+
+          echo "=== Creating wisecow-tls secret and applying Ingress ===" | tee -a "$LOG"
+          kubectl create secret tls wisecow-tls \
+            --cert=/tmp/wisecow-certs/wisecow.crt \
+            --key=/tmp/wisecow-certs/wisecow.key | tee -a "$LOG"
+          # Retry briefly in case the ingress-nginx admission webhook is still warming up
+          INGRESS_APPLIED=false
+          for attempt in $(seq 1 6); do
+            if kubectl apply -f k8s/ingress.yaml 2>&1 | tee -a "$LOG"; then
+              INGRESS_APPLIED=true
+              break
+            fi
+            sleep 5
+          done
+          test "${INGRESS_APPLIED}" = "true"
+          kubectl get ingress wisecow-ingress -o wide | tee -a "$LOG"
+
+          echo "=== Waiting for Ingress route readiness ===" | tee -a "$LOG"
+          HTTPS_READY=false
+          for attempt in $(seq 1 20); do
+            if curl -sS --max-time 5 --cacert /tmp/wisecow-certs/wisecow.crt \
+              --resolve wisecow.local:8443:127.0.0.1 \
+              https://wisecow.local:8443/ 2>/dev/null | grep -q "<pre>"; then
+              echo "HTTPS route ready on attempt ${attempt}" | tee -a "$LOG"
+              HTTPS_READY=true
+              break
+            fi
+            sleep 3
+          done
+          test "${HTTPS_READY}" = "true"
+
+          echo "=== HTTP -> HTTPS redirect check ===" | tee -a "$LOG"
+          REDIRECT="$(curl -sS --max-time 10 -o /dev/null -w '%{http_code} %{redirect_url}' \
+            --resolve wisecow.local:8081:127.0.0.1 http://wisecow.local:8081/)"
+          echo "HTTP redirect result: ${REDIRECT}" | tee -a "$LOG"
+          echo "${REDIRECT}" | grep -qE "^(301|302|307|308) https://wisecow\.local"
+
+          echo "=== HTTPS check WITH self-signed CA cert ===" | tee -a "$LOG"
+          TLS_RESP="$(curl -i -sS --max-time 15 \
+            --cacert /tmp/wisecow-certs/wisecow.crt \
+            --resolve wisecow.local:8443:127.0.0.1 https://wisecow.local:8443/)"
+          echo "${TLS_RESP}" | tee -a "$LOG"
+          echo "${TLS_RESP}" | grep -q "<pre>"
+
+          echo "=== Verify untrusted TLS cert is rejected without --cacert ===" | tee -a "$LOG"
+          set +e
+          curl -sS --max-time 10 --resolve wisecow.local:8443:127.0.0.1 https://wisecow.local:8443/ > /dev/null 2>> "$LOG"
+          UNTRUSTED_EXIT=$?
+          set -e
+          echo "curl untrusted TLS exit code (non-zero expected): ${UNTRUSTED_EXIT}" | tee -a "$LOG"
+          test "${UNTRUSTED_EXIT}" -ne 0
+
+          echo "=== application_health_checker.py vs HTTPS Ingress (--insecure) ===" | tee -a "$LOG"
+          echo "127.0.0.1 wisecow.local" | sudo tee -a /etc/hosts > /dev/null
+          set +e
+          python scripts/application_health_checker.py https://wisecow.local:8443 \
+            --insecure --timeout 5 --retries 3 --retry-delay 1 \
+            --log-file ci-logs/health-checker-tls.log \
+            --json > ci-logs/health-checker-tls.json 2> ci-logs/health-checker-tls-stderr.log
+          echo "TLS health checker exit code: $?" | tee -a "$LOG"
+          set -e
+
+      - name: Collect Kubernetes diagnostics
+        if: always()
+        shell: bash
+        run: |
+          mkdir -p ci-logs
+          kubectl get all,ingress,events -A > ci-logs/k8s-diagnostics.log 2>&1 || true
+          kubectl describe deployment wisecow-deployment >> ci-logs/k8s-diagnostics.log 2>&1 || true
+          kubectl describe ingress wisecow-ingress >> ci-logs/k8s-diagnostics.log 2>&1 || true
+          kubectl logs -l app=wisecow --tail=100 > ci-logs/wisecow-pod-logs.log 2>&1 || true
+          kubectl logs -n ingress-nginx -l app.kubernetes.io/component=controller --tail=100 > ci-logs/ingress-controller.log 2>&1 || true
+
+      - name: Delete temporary certificates and kind cluster
+        if: always()
+        run: |
+          rm -rf /tmp/wisecow-certs
+          kind delete cluster --name "${KIND_CLUSTER_NAME}" || true
+
+      - name: Upload Docker, Kubernetes & TLS integration logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: integration-test-logs
+          path: ci-logs/
+          retention-days: 14
+
+  # ---------------------------------------------------------------------------
+  # Job 3: Build & Push Docker image to GHCR (after tests & kind checks pass)
+  # Lowercase target: ghcr.io/mdsaidanima/accuknox-qa-assessment
+  # ---------------------------------------------------------------------------
+  build-and-push:
+    name: Build & Push Image to GHCR
+    needs: [test, integration-test]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      image_tag: ${{ steps.image.outputs.sha_tag }}
+      image_name: ${{ steps.image.outputs.name }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Compute lowercase GHCR image name and immutable SHA tag
+        id: image
+        run: |
+          IMAGE_NAME="${REGISTRY}/${GITHUB_REPOSITORY,,}"
+          SHA_TAG="sha-${GITHUB_SHA}"
+          echo "name=${IMAGE_NAME}" >> "$GITHUB_OUTPUT"
+          echo "sha_tag=${SHA_TAG}" >> "$GITHUB_OUTPUT"
+          echo "Target image: ${IMAGE_NAME}:${SHA_TAG}"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract Docker metadata (tags & labels)
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ steps.image.outputs.name }}
+          tags: |
+            type=raw,value=latest,enable={{is_default_branch}}
+            type=sha,prefix=sha-,format=long
+
+      - name: Build and push Docker image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          push: ${{ github.event_name != 'pull_request' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  # ---------------------------------------------------------------------------
+  # Job 4 (Challenge Goal): Persistent Continuous Deployment to External K8s
+  # Unlike Job 2 (ephemeral kind cluster), this targets a real persistent
+  # cluster and is skipped safely unless vars.ENABLE_K8S_DEPLOY == 'true'
+  # and secrets.KUBECONFIG_BASE64 is configured in GitHub repository settings.
+  # ---------------------------------------------------------------------------
+  deploy:
+    name: Deploy to Persistent Kubernetes (Optional)
+    needs: build-and-push
+    runs-on: ubuntu-latest
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.ENABLE_K8S_DEPLOY == 'true'
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up kubectl
+        uses: azure/setup-kubectl@v4
+        with:
+          version: "v1.31.0"
+
+      - name: Configure kubeconfig securely
+        env:
+          KUBECONFIG_BASE64: ${{ secrets.KUBECONFIG_BASE64 }}
+        run: |
+          if [ -z "$KUBECONFIG_BASE64" ]; then
+            echo "::error::KUBECONFIG_BASE64 secret is not configured."
+            exit 1
+          fi
+          mkdir -p "$HOME/.kube"
+          printf '%s' "$KUBECONFIG_BASE64" | base64 --decode > "$HOME/.kube/config"
+          chmod 600 "$HOME/.kube/config"
+
+      - name: Apply Kubernetes manifests atomically with immutable SHA image
+        env:
+          IMAGE_NAME: ${{ needs.build-and-push.outputs.image_name }}
+          IMAGE_TAG: ${{ needs.build-and-push.outputs.image_tag }}
+          K8S_NAMESPACE: ${{ vars.K8S_NAMESPACE || 'default' }}
+        run: |
+          kubectl set image --local -f k8s/deployment.yaml wisecow="${IMAGE_NAME}:${IMAGE_TAG}" -o yaml | kubectl apply -n "$K8S_NAMESPACE" -f -
+          kubectl apply -n "$K8S_NAMESPACE" -f k8s/service.yaml
+          kubectl apply -n "$K8S_NAMESPACE" -f k8s/ingress.yaml
+          kubectl rollout status -n "$K8S_NAMESPACE" deployment/wisecow-deployment --timeout=120s
+
+      - name: Remove temporary kubeconfig
+        if: always()
+        run: rm -f "$HOME/.kube/config"

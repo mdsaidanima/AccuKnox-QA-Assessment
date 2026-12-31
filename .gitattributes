@@ -1,0 +1,13 @@
+# Normalize line endings across Windows and Linux contributors
+* text=auto
+
+# Shell scripts and container build files MUST use LF for Linux execution
+*.sh text eol=lf
+Dockerfile text eol=lf
+*.yaml text eol=lf
+*.yml text eol=lf
+*.py text eol=lf
+*.md text eol=lf
+*.ini text eol=lf
+*.txt text eol=lf
+*.csv text eol=lf

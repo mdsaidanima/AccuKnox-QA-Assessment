@@ -1,0 +1,7 @@
+# Runtime dependencies for monitoring and health checking scripts
+psutil>=5.9.0,<8.0.0
+requests>=2.31.0,<3.0.0
+
+# Testing and static manifest validation dependencies
+pytest>=8.0.0,<10.0.0
+PyYAML>=6.0.0,<7.0.0
